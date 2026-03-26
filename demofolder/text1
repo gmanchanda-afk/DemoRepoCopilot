@@ -413,6 +413,8 @@ public with sharing class LoyaltyPromotionTablesController {
             }
         }
 
+        
+
         return results;
     }
 }
