@@ -165,7 +165,7 @@ public with sharing class LoyaltyPromotionTablesController {
         @AuraEnabled public List<Promotion> eligiblePromotions;
         @AuraEnabled public List<Promotion> ineligiblePromotions;
 
-        @AuraEnabled public Map<Id,String> promsIdToLMPMStatusMap;
+        @AuraEnabled public Map<Id,String> promoIdToStatusMap;
         @AuraEnabled public Map<Id,Boolean> promotionValidationMap;
         @AuraEnabled public Map<Id,String> promotionRelationshipTypeMap;
 
@@ -180,7 +180,7 @@ public with sharing class LoyaltyPromotionTablesController {
             this.enrolledPromotions = enrolled;
             this.eligiblePromotions = eligible;
             this.ineligiblePromotions = ineligible;
-            this.promsIdToLMPMStatusMap = statusMap;
+            this.promoIdToStatusMap = statusMap;
             this.promotionValidationMap = validationMap;
             this.promotionRelationshipTypeMap = new Map<Id,String>();
         }
