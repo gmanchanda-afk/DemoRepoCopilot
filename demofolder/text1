@@ -48,7 +48,6 @@ public with sharing class LoyaltyPromotionTablesController {
             SELECT Id, MembershipNumber
             FROM LoyaltyProgramMember
             WHERE Id = :loyaltyProgramMemberId
-            LIMIT 1
         ];
 
             promoIdToStatus.put(lpmp.PromotionId, lpmp.EngagementStatus__c);
