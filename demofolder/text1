@@ -1,0 +1,418 @@
+/**
+ * ――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――
+ * Class Name      : LoyaltyPromotionTablesController
+ * Author/Team     : Gautam Manchanda (Piranhas)
+ * Created Date    : Jan 23, 2026
+ * Last Modified By: Gautam Manchanda
+ * Last Modified On: Jan 23, 2026
+ * Description     : This class is the controller for LoyaltyPromotionTables LWC 
+ *  
+ * Change History  :
+ *  Date          │   Author     │   Change
+ * ――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――
+ *  Jan 23, 2026  │ Gautam Manchanda   │ Initial version
+ * ――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――
+ */
+public with sharing class LoyaltyPromotionTablesController {
+
+    @AuraEnabled(cacheable=true)
+    public static PromotionTablesWrapper getPromotionTables(Id loyaltyProgramMemberId) {
+
+        if (loyaltyProgramMemberId == null) {
+            throw new AuraHandledException('Missing loyaltyProgramMemberId');
+        }
+
+        LoyaltyProgramMember member = [
+            SELECT Id, MembershipNumber
+            FROM LoyaltyProgramMember
+            WHERE Id = :loyaltyProgramMemberId
+        ];
+
+        if (String.isBlank(member.MembershipNumber)) {
+            throw new AuraHandledException('Membership number not found for member.');
+        }
+
+        String membershipNumber = member.MembershipNumber;
+
+        Map<Id,String> promoIdToStatus = new Map<Id,String>();
+        Set<Id> registeredIds = new Set<Id>();
+
+        for (LoyaltyProgramMbrPromotion lpmp : [
+            SELECT PromotionId, EngagementStatus__c
+            FROM LoyaltyProgramMbrPromotion
+            WHERE LoyaltyProgramMemberId = :loyaltyProgramMemberId
+            AND PromotionId != null
+        ]) {
+
+            LoyaltyProgramMember member = [
+            SELECT Id, MembershipNumber
+            FROM LoyaltyProgramMember
+            WHERE Id = :loyaltyProgramMemberId
+            LIMIT 1
+        ];
+
+            promoIdToStatus.put(lpmp.PromotionId, lpmp.EngagementStatus__c);
+
+            if (lpmp.EngagementStatus__c != 'Unregistered') {
+                registeredIds.add(lpmp.PromotionId);
+            }
+        }
+
+        List<Id> eligibleIds =
+            PromotionsAPIUtilityClass.getEligibleButNotEnrolledPromotionIdsByMembershipNumber(membershipNumber);
+
+        List<Id> ineligibleIds =
+            PromotionsAPIUtilityClass.getIneligiblePromotionsByMembershipNumber(membershipNumber);
+
+        Set<Id> eligibleButNotRegisteredIds = new Set<Id>();
+
+        for (Id pid : eligibleIds) {
+            if (!registeredIds.contains(pid)) {
+                eligibleButNotRegisteredIds.add(pid);
+            }
+        }
+
+        Set<Id> idsToQuery = new Set<Id>();
+        idsToQuery.addAll(registeredIds);
+        idsToQuery.addAll(eligibleButNotRegisteredIds);
+        idsToQuery.addAll(ineligibleIds);
+
+        Map<Id,Promotion> promotionMap = new Map<Id,Promotion>();
+
+        if (!idsToQuery.isEmpty()) {
+
+            promotionMap = new Map<Id,Promotion>([
+                SELECT
+                    Id,
+                    Name,
+                    Description,
+                    PromotionCode,
+                    EndDate,
+                    EnrollmentStartDate,
+                    EnrollmentEndDate,
+                    AllowUnregistration__c,
+                    IsEnrollmentRequired,
+                    StartDate,
+                    Targeted__c
+                FROM Promotion
+                WHERE Id IN :idsToQuery
+                AND IsEnrollmentRequired = true
+            ]);
+        }
+
+        List<Promotion> registeredPromotions = new List<Promotion>();
+        List<Promotion> eligiblePromotions = new List<Promotion>();
+        List<Promotion> ineligiblePromotions = new List<Promotion>();
+
+        for (Id pid : registeredIds) {
+            if (promotionMap.containsKey(pid)) {
+                registeredPromotions.add(promotionMap.get(pid));
+            }
+        }
+
+        for (Id pid : eligibleButNotRegisteredIds) {
+            if (promotionMap.containsKey(pid)) {
+                eligiblePromotions.add(promotionMap.get(pid));
+            }
+        }
+
+        for (Id pid : ineligibleIds) {
+            if (promotionMap.containsKey(pid)) {
+                ineligiblePromotions.add(promotionMap.get(pid));
+            }
+        }
+
+        Map<Id,Boolean> promotionValidationMap = new Map<Id,Boolean>();
+
+        if (!eligiblePromotions.isEmpty()) {
+
+            Set<Id> eligibleIdsSet = new Set<Id>();
+
+            for (Promotion p : eligiblePromotions) {
+                eligibleIdsSet.add(p.Id);
+            }
+
+            Map<Id,Boolean> validationResults =
+                validatePromotions(eligibleIdsSet, loyaltyProgramMemberId);
+
+            if (validationResults != null) {
+                promotionValidationMap = validationResults;
+            }
+        }
+
+        Map<Id,String> promotionRelationshipTypeMap = getPromotionRelationshipTypes(
+            eligiblePromotions,
+            loyaltyProgramMemberId,
+            registeredIds
+        );
+
+        PromotionTablesWrapper wrapper = new PromotionTablesWrapper(
+            registeredPromotions,
+            eligiblePromotions,
+            ineligiblePromotions,
+            promoIdToStatus,
+            promotionValidationMap
+        );
+
+        wrapper.promotionRelationshipTypeMap = promotionRelationshipTypeMap;
+
+        return wrapper;
+    }
+
+
+    public class PromotionTablesWrapper {
+
+        @AuraEnabled public List<Promotion> enrolledPromotions;
+        @AuraEnabled public List<Promotion> eligiblePromotions;
+        @AuraEnabled public List<Promotion> ineligiblePromotions;
+
+        @AuraEnabled public Map<Id,String> promsIdToLMPMStatusMap;
+        @AuraEnabled public Map<Id,Boolean> promotionValidationMap;
+        @AuraEnabled public Map<Id,String> promotionRelationshipTypeMap;
+
+        public PromotionTablesWrapper(
+            List<Promotion> enrolled,
+            List<Promotion> eligible,
+            List<Promotion> ineligible,
+            Map<Id,String> statusMap,
+            Map<Id,Boolean> validationMap
+        ) {
+
+            this.enrolledPromotions = enrolled;
+            this.eligiblePromotions = eligible;
+            this.ineligiblePromotions = ineligible;
+            this.promsIdToLMPMStatusMap = statusMap;
+            this.promotionValidationMap = validationMap;
+            this.promotionRelationshipTypeMap = new Map<Id,String>();
+        }
+    }
+
+
+    @AuraEnabled
+    public static void registerMemberForPromotion(Id loyaltyProgramMemberId, Id promotionId) {
+
+        if (loyaltyProgramMemberId == null || promotionId == null) {
+            throw new AuraHandledException('Missing loyaltyProgramMemberId or promotionId.');
+        }
+
+        try {
+
+            List<LoyaltyProgramMbrPromotion> existingList = [
+                SELECT Id, EngagementStatus__c
+                FROM LoyaltyProgramMbrPromotion
+                WHERE LoyaltyProgramMemberId = :loyaltyProgramMemberId
+                AND PromotionId = :promotionId
+                LIMIT 1
+            ];
+
+            if (!existingList.isEmpty()) {
+
+                LoyaltyProgramMbrPromotion existing = existingList[0];
+
+                if (existing.EngagementStatus__c == 'Unregistered') {
+                    existing.EngagementStatus__c = 'Registered';
+                    update existing;
+                }
+
+                return;
+            }
+
+            insert new LoyaltyProgramMbrPromotion(
+                LoyaltyProgramMemberId = loyaltyProgramMemberId,
+                PromotionId = promotionId,
+                EngagementStatus__c = 'Registered'
+            );
+
+        }
+        catch (Exception e) {
+            IHGLogger.error(e.getMessage() + ' ' + e.getStackTraceString(), e);
+            throw new AuraHandledException(e.getMessage());
+        }
+        finally {
+            IHGLogger.saveLog();
+        }
+    }
+
+
+    @AuraEnabled
+    public static void unregisterPromotion(String promotionId, Id loyaltyProgramMemberId) {
+
+        if (promotionId == null || loyaltyProgramMemberId == null) {
+            throw new AuraHandledException('Missing loyaltyProgramMemberId or promotionId.');
+        }
+
+        try {
+
+            LoyaltyProgramMbrPromotion promo = [
+                SELECT Id, EngagementStatus__c
+                FROM LoyaltyProgramMbrPromotion
+                WHERE PromotionId = :promotionId
+                AND LoyaltyProgramMemberId = :loyaltyProgramMemberId
+                LIMIT 1
+            ];
+
+            promo.EngagementStatus__c = 'Unregistered';
+            update promo;
+
+        }
+        catch (Exception e) {
+            IHGLogger.error(e.getMessage() + ' ' + e.getStackTraceString(), e);
+            throw new AuraHandledException(e.getMessage());
+        }
+        finally {
+            IHGLogger.saveLog();
+        }
+    }
+
+
+    public static Map<Id,String> getPromotionRelationshipTypes(
+        List<Promotion> eligiblePromotions,
+        Id memberId,
+        Set<Id> registeredIds
+    ) {
+
+        Map<Id,String> relationshipTypeMap = new Map<Id,String>();
+
+        if (eligiblePromotions == null || eligiblePromotions.isEmpty()) {
+            return relationshipTypeMap;
+        }
+
+        Set<Id> eligiblePromoIds = new Set<Id>();
+
+        for (Promotion p : eligiblePromotions) {
+            eligiblePromoIds.add(p.Id);
+        }
+
+        List<PromotionRelationship__c> relationships = [
+            SELECT Id, ParentPromotion__c, RelatedPromotion__c, Type__c
+            FROM PromotionRelationship__c
+            WHERE IsActive__c = true
+            AND RelatedPromotion__c IN :eligiblePromoIds
+            AND Type__c IN ('Include Promotion', 'Secondary Promotion', 'Exclude Promotion')
+        ];
+
+        for (PromotionRelationship__c pr : relationships) {
+
+            if (pr.Type__c == 'Include Promotion') {
+                relationshipTypeMap.put(pr.RelatedPromotion__c, 'Included');
+            }
+            else if (pr.Type__c == 'Secondary Promotion') {
+                relationshipTypeMap.put(pr.RelatedPromotion__c, 'Secondary');
+            }
+            else if (pr.Type__c == 'Exclude Promotion') {
+
+                // Only mark as Excluded if member is registered for the parent promotion
+                if (registeredIds.contains(pr.ParentPromotion__c)) {
+                    relationshipTypeMap.put(pr.RelatedPromotion__c, 'Excluded');
+                }
+            }
+        }
+
+        return relationshipTypeMap;
+    }
+
+    public static Map<Id,Boolean> validatePromotions(Set<Id> promotionIds, Id memberId) {
+
+        List<PromotionRelationship__c> relationships = new List<PromotionRelationship__c>();
+
+        if (promotionIds != null && !promotionIds.isEmpty()) {
+
+            relationships = [
+                SELECT Id, ParentPromotion__c, RelatedPromotion__c, Type__c
+                FROM PromotionRelationship__c
+                WHERE IsActive__c = true
+                AND (
+                    (ParentPromotion__c IN :promotionIds
+                        AND Type__c IN ('Exclude Promotion','Required Promotion'))
+                    OR
+                    (RelatedPromotion__c IN :promotionIds
+                        AND Type__c IN ('Secondary Promotion', 'Include Promotion', 'Exclude Promotion'))
+                )
+            ];
+        }
+
+        return validatePromotionsLogic(promotionIds, memberId, relationships);
+    }
+
+
+    @TestVisible
+    private static Map<Id,Boolean> validatePromotionsLogic(
+        Set<Id> promotionIds,
+        Id memberId,
+        List<PromotionRelationship__c> relationships
+    ) {
+
+        Map<Id,Boolean> results = new Map<Id,Boolean>();
+
+        if (promotionIds == null || promotionIds.isEmpty()) {
+            return results;
+        }
+
+        for (Id pid : promotionIds) {
+            results.put(pid, true);
+        }
+
+        Map<Id,Set<Id>> exclusionsToCheck = new Map<Id,Set<Id>>();
+        Set<Id> potentialConflictPromoIds = new Set<Id>();
+
+        for (PromotionRelationship__c pr : relationships) {
+
+            if (pr.Type__c == 'Required Promotion'
+                && promotionIds.contains(pr.ParentPromotion__c)) {
+
+                results.put(pr.ParentPromotion__c, false);
+
+            }
+            else if (pr.Type__c == 'Secondary Promotion'
+                && promotionIds.contains(pr.RelatedPromotion__c)) {
+
+                results.put(pr.RelatedPromotion__c, false);
+
+            }
+            else if (pr.Type__c == 'Exclude Promotion'
+                && promotionIds.contains(pr.ParentPromotion__c)) {
+
+                if (!exclusionsToCheck.containsKey(pr.ParentPromotion__c)) {
+                    exclusionsToCheck.put(pr.ParentPromotion__c, new Set<Id>());
+                }
+
+                exclusionsToCheck.get(pr.ParentPromotion__c)
+                    .add(pr.RelatedPromotion__c);
+
+                potentialConflictPromoIds.add(pr.RelatedPromotion__c);
+            }
+        }
+
+        if (!potentialConflictPromoIds.isEmpty()) {
+
+            Set<Id> enrolledConflictIds = new Set<Id>();
+
+            for (LoyaltyProgramMbrPromotion lpmp : [
+                SELECT PromotionId
+                FROM LoyaltyProgramMbrPromotion
+                WHERE LoyaltyProgramMemberId = :memberId
+                AND PromotionId IN :potentialConflictPromoIds
+                AND EngagementStatus__c != 'UnRegistered'
+            ]) {
+
+                enrolledConflictIds.add(lpmp.PromotionId);
+            }
+
+            for (Id promoId : exclusionsToCheck.keySet()) {
+
+                if (results.get(promoId)) {
+
+                    for (Id conflictId : exclusionsToCheck.get(promoId)) {
+
+                        if (enrolledConflictIds.contains(conflictId)) {
+                            results.put(promoId,false);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        return results;
+    }
+}
